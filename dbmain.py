@@ -1,84 +1,99 @@
-import os
-import urllib.parse
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
-from sqlalchemy import create_engine
+from google.cloud import bigquery
 import dbconnection as db
-import pathlib
 from pathlib import Path
-
-json_path = Path(
-    "C:/Users/924001957/PyCharmMiscProject/bq-automation-service-dev.json"
-)
-os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(json_path.resolve())
+import os
 
 engine = db.mysql_connection()
 
 pins = [
-    {'name': 'trec-mds', 'table': 'trec_frontliner'},
-    {'name': 'trec-product', 'table': 'trec_product'},
-    {'name': 'trec-outlet', 'table': 'trec_outlet'},
-    {'name': 'trec-visit', 'table': 'trec_visit'},
-    {'name': 'trec-sampling', 'table': 'trec_sampling'},
-    {'name': 'trec-program', 'table': 'trec_program'},
+    {'name': 'trec-mds',          'table': 'trec_frontliner'},
+    {'name': 'trec-product',      'table': 'trec_product'},
+    {'name': 'trec-outlet',       'table': 'trec_outlet'},
+    {'name': 'trec-visit',        'table': 'trec_visit'},
+    {'name': 'trec-sampling',     'table': 'trec_sampling'},
+    {'name': 'trec-program',      'table': 'trec_program'},
     {'name': 'trec-productivity', 'table': 'trec_productivity'},
 ]
 
-BUCKET_PATH = 'gs://data_analytics_mai_dev/mds_ab1'
+json_path = Path("C:/Users/924001957/PyCharmMiscProject/bq-automation-service-dev.json")
+os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(json_path.resolve())
+
+BQ_PROJECT = 'ot-general-dev'
+BQ_DATASET = 'poc_mds'
 
 
-def export_tables_to_parquet(sql_engine, tables_list):
+def _validate_bq_config():
+    if '.' in BQ_DATASET:
+        raise ValueError(
+            f"BQ_DATASET must be a plain dataset name, not a dotted path. "
+            f"Got '{BQ_DATASET}'. Remove the project prefix and keep only the dataset name."
+        )
+
+
+# ── FIX: convert any timedelta column → string "HH:MM:SS" ──────────────────
+def _preprocess_chunk(df: pd.DataFrame) -> pd.DataFrame:
+    df.columns = df.columns.str.lower()
+    for col in df.columns:
+        if pd.api.types.is_timedelta64_dtype(df[col]):
+            df[col] = df[col].apply(lambda x: str(x) if pd.notna(x) else None)
+    return df
+# ───────────────────────────────────────────────────────────────────────────
+
+
+def load_tables_to_bigquery(sql_engine, tables_list):
+
+    _validate_bq_config()
+    bq_client = bigquery.Client(project=BQ_PROJECT)
 
     with sql_engine.connect() as connection:
         for pin in tables_list:
-            name = pin['name']
-            table = pin['table']
+            table       = pin['table']
+            bq_table_id = f"{BQ_PROJECT}.{BQ_DATASET}.{table}"
+            print(f"Processing {table} → {bq_table_id} ...")
 
-            print(f"Processing {table}...")
-
-            query = f"SELECT * FROM {table}"
-            output_path = f"{BUCKET_PATH}/{name}.parquet"
-
-            chunk_size = 50000
-            writer = None
-            has_data = False
+            query      = f"SELECT *,timestamp () created_at, timestamp  () updated_at FROM {table}"
+            chunk_size = 50_000
+            has_data   = False
+            schema     = None
 
             try:
-                chunks = pd.read_sql_query(query, connection, chunksize=chunk_size)
-
-                for chunk in chunks:
+                for chunk in pd.read_sql_query(query, connection, chunksize=chunk_size):
                     has_data = True
+                    chunk = _preprocess_chunk(chunk)   # ← apply fix here
 
-                    # Convert Pandas DataFrame chunk to PyArrow Table
-                    table_chunk = pa.Table.from_pandas(chunk, preserve_index=False)
-
-                    # Initialize the ParquetWriter on the first chunk
-                    if writer is None:
-                        writer = pq.ParquetWriter(output_path, table_chunk.schema, compression='snappy')
-
-                    # Append chunk to GCS target file
-                    writer.write_table(table_chunk)
-
-                # Close writer to flush remaining data to GCS
-                if writer:
-                    writer.close()
+                    if schema is None:
+                        job_config = bigquery.LoadJobConfig(
+                            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+                            autodetect=True,
+                        )
+                        job = bq_client.load_table_from_dataframe(
+                            chunk, bq_table_id, job_config=job_config
+                        )
+                        job.result()
+                        schema = bq_client.get_table(bq_table_id).schema
+                    else:
+                        job_config = bigquery.LoadJobConfig(
+                            write_disposition=bigquery.WriteDisposition.WRITE_APPEND,
+                            schema=schema,
+                        )
+                        job = bq_client.load_table_from_dataframe(
+                            chunk, bq_table_id, job_config=job_config
+                        )
+                        job.result()
 
                 if has_data:
-                    print(f"Sukses catch -> {output_path}")
+                    print(f"  ✓ Sukses insert → {bq_table_id}")
                 else:
-                    print(f"Table {table} is empty. Skipping.")
+                    print(f"  – Table {table} is empty. Skipping.")
 
             except Exception as e:
-                # Ensure the writer safely closes if things break midway
-                if writer:
-                    writer.close()
-                print(f"Error processing table {table}: {str(e)}")
+                print(f"  ✗ Error processing table {table}: {e}")
 
 
-# Run the function
+# Run
 try:
-    export_tables_to_parquet(engine, pins)
+    load_tables_to_bigquery(engine, pins)
 finally:
     engine.dispose()
     print("Database engine connection pool closed.")

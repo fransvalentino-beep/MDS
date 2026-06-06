@@ -25,17 +25,14 @@ from sqlalchemy import create_engine
 import urllib.parse
 
 def mysql_connection():
-    # 1. Database Credentials & Encoding
     USER = "trec.orangtua.db"
     raw_password = "sD110NtVk)qprc@&"
-    # URL encode the password to safely handle characters like @ and )
     PASSWORD = urllib.parse.quote_plus(raw_password)
 
     HOST = "103.193.178.121"
     PORT = "3306"
     DB_NAME = "trecxorangtua_intgr"
 
-    # Create the engine with the encoded password
     engine = create_engine(f"mysql+pymysql://{USER}:{PASSWORD}@{HOST}:{PORT}/{DB_NAME}")
 
     return engine
